@@ -122,11 +122,13 @@
 
     // gli avvisi dei siti si raccolgono per gruppo ( tipo, destinatari e deploy; gli esterni fanno gruppo fra loro ), e
     // si avvisa solo quando cambia lo stato del gruppo: da tutto su a giù col primo sito che cade, da giù a tutto su
-    // quando torna l'ultimo, col downtime; i siti che cadono o tornano in mezzo non mandano mail. Un multisito di 30
-    // siti mandava 30 mail ( 41 siti GIMBE giù insieme tre volte l'08/11/2026 ); lo stato dei gruppi sta in stato.json
+    // quando torna l'ultimo, col downtime; i siti che tornano in mezzo, o che ricadono dopo essere tornati, non mandano
+    // mail. Un multisito di 30 siti mandava 30 mail ( 41 siti giù insieme tre volte l'08/11/2026 ); lo stato dei gruppi
+    // sta in stato.json. Un sito nuovo per l'episodio che cade a gruppo già giù manda invece una mail di aggiornamento,
+    // una per giro: senza, il 14/11/2026 il referente ha saputo di 2 siti giù su 41 ( i 2 avevano finito prima il ritardo )
     $gruppi = isset( $prima['gruppi'] ) ? $prima['gruppi'] : array();
-    $nuovi = $toccati = $certificati = array();
-    $raccogli = function( $tipo, $a, $h, $riga, $dal = NULL, $muto = false ) use( &$gruppi, &$nuovi, &$toccati, &$certificati, &$siti, $ora ) {
+    $nuovi = $aggiunti = $toccati = $certificati = array();
+    $raccogli = function( $tipo, $a, $h, $riga, $dal = NULL, $muto = false ) use( &$gruppi, &$nuovi, &$aggiunti, &$toccati, &$certificati, &$siti, $ora ) {
         $g = ! empty( $siti[ $h ]['deploy'] ) ? $siti[ $h ]['deploy'] : ( ! empty( $siti[ $h ]['esterno'] ) ? 'esterni' : ( isset( $siti[ $h ]['origine'] ) ? $siti[ $h ]['origine'] : 'altri' ) );
         $giu = array( 'su' => 'giu', 'raggiungibile' => 'referente' );
         $k = ( isset( $giu[ $tipo ] ) ? $giu[ $tipo ] : $tipo ) . '|' . json_encode( array_values( (array) $a ) ) . '|' . $g;
@@ -146,6 +148,9 @@
                 if( ! $muto ) {
                     $nuovi[ $k ] = true;
                 }
+            }
+            if( ! $muto && ! isset( $nuovi[ $k ] ) && ! isset( $gruppi[ $k ]['giu'][ $h ] ) && ! isset( $gruppi[ $k ]['tornati'][ $h ] ) ) {
+                $aggiunti[ $k ][ $h ] = $riga;
             }
             if( ! $muto || ! isset( $gruppi[ $k ]['giu'][ $h ] ) ) {
                 $gruppi[ $k ]['giu'][ $h ] = $riga;
@@ -237,6 +242,11 @@
             $n = count( $gr['giu'] );
             $posta[] = array( $gr['a'], ( $n === 1 ) ? '[uptime] ' . key( $gr['giu'] ) . $oggetti[ $gr['tipo'] ][0] : $prefisso . $n . ' ' . $oggetti[ $gr['tipo'] ][1],
                 implode( ( $n === 1 ) ? '' : PHP_EOL, $gr['giu'] ) );
+        } elseif( ! empty( $aggiunti[ $k ] ) && ! empty( $gr['giu'] ) ) {
+            $n = count( $aggiunti[ $k ] );
+            $oggetto = ( ( $n === 1 ) ? 'anche ' . key( $aggiunti[ $k ] ) . $oggetti[ $gr['tipo'] ][0] : 'altri ' . $n . ' ' . $oggetti[ $gr['tipo'] ][1] );
+            $posta[] = array( $gr['a'], $prefisso . $oggetto . ' ( ' . count( $gr['giu'] ) . ' in tutto )',
+                implode( PHP_EOL, $aggiunti[ $k ] ) . PHP_EOL . PHP_EOL . 'Ancora giu\' ( ' . count( $gr['giu'] ) . ' ):' . PHP_EOL . PHP_EOL . implode( PHP_EOL, $gr['giu'] ) );
         } elseif( isset( $toccati[ $k ] ) && empty( $gr['giu'] ) ) {
             $n = count( $gr['tornati'] );
             $durata = uptimeDurata( $ora - $gr['dal'] );

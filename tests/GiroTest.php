@@ -256,12 +256,14 @@
             list( $uscita, $out, $err ) = $this->giro();
             $this->assertStringContainsString( "avviso non inviato: [uptime] giu.test GIU'", $err );
 
-            // cade anche giu2.test, a gruppo già giù: nessuna mail
+            // cade anche giu2.test, a gruppo già giù: una mail di aggiornamento, una sola
             self::scriviConfig( '/assente', '/assente' );
             $this->giro();
             $this->giro();
             list( $uscita, $out, $err ) = $this->giro();
             $this->assertSame( "inizio giu2.test\n", $out );
+            $this->assertSame( 1, substr_count( $err, "avviso non inviato: [uptime] esterni: anche giu2.test GIU' ( 2 in tutto )" ) );
+            list( $uscita, $out, $err ) = $this->giro();
             $this->assertStringNotContainsString( 'GIU', $err );
 
             // torna giu.test e giu2.test resta giù: nessuna mail
@@ -270,10 +272,17 @@
             $this->assertSame( "fine giu.test\n", $out );
             $this->assertStringNotContainsString( 'di nuovo', $err );
 
+            // giu.test ricade a gruppo ancora giù: era già nell'episodio, nessuna mail
+            self::scriviConfig( '/assente', '/assente' );
+            $this->giro();
+            $this->giro();
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertStringNotContainsString( 'GIU', $err );
+
             // torna anche giu2.test: una mail sola, per il gruppo, col downtime
             self::scriviConfig( '/ok', '/ok' );
             list( $uscita, $out, $err ) = $this->giro();
-            $this->assertSame( "fine giu2.test\n", $out );
+            $this->assertSame( "fine giu.test\nfine giu2.test\n", $out );
             $this->assertSame( 1, substr_count( $err, 'avviso non inviato: [uptime] esterni: di nuovo tutto su dopo 1 minuto' ) );
             $this->assertArrayNotHasKey( 'esterni', array_column( json_decode( file_get_contents( self::$cartella . 'dati/stato.json' ), true )['gruppi'], 'gruppo', 'gruppo' ) );
 
