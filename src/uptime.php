@@ -21,8 +21,8 @@
      * minuto; la configurazione del cluster sta in /etc/glisweb/uptime.yaml, quella del singolo sito in
      * etc/uptime/<host>.yaml del suo deploy. Il dettaglio è in docs/MANUALE.md.
      *
-     * Le funzioni da uptimeAggiorna() a uptimeDowntime(), più uptimeRegexp(), uptimeProfilo(), uptimeEsterni() e
-     * uptimeImpronta(), sono pure, e le provano i test di tests/; le altre toccano la rete o il filesystem.
+     * Le funzioni da uptimeAggiorna() a uptimeDowntime(), più uptimeRegexp(), uptimeProfilo(), uptimeEsterni(),
+     * uptimeImpronta() e uptimeRiavvio(), sono pure, e le provano i test di tests/; le altre toccano la rete o il filesystem.
      *
      * costanti
      * ========
@@ -31,6 +31,7 @@
      * UPTIME_DEFAULT                   | i default di un sito, sovrascritti da etc/uptime/<host>.yaml
      * UPTIME_CONFIG                    | la configurazione del cluster
      * UPTIME_DATI                      | la cartella di default dei dati ( vista e registro )
+     * UPTIME_RIAVVIO                   | i default di un gruppo di siti esterni da riavviare
      *
      * funzioni
      * ========
@@ -53,6 +54,10 @@
      * uptimeTransizione()              | ricava l'evento del registro dal cambio di stato di un sito
      * uptimeDowntime()                 | genera il DOWNTIME.md di un progetto dal registro
      * uptimeAvvisa()                   | manda un avviso via SMTP diretto
+     * uptimeRiavvio()                  | decide cosa fare del riavvio di un gruppo di siti esterni
+     * uptimeAzureCredenziali()         | legge le credenziali Azure di un gruppo da riavviare
+     * uptimeAzureToken()               | chiede ad Azure il token di un service principal
+     * uptimeAzureVm()                  | legge lo stato di una macchina virtuale Azure, o la riavvia
      *
      * dipendenze
      * ==========
@@ -101,6 +106,27 @@
     define( 'UPTIME_DATI', '/var/lib/glisweb-check-24x7/' );
 
     /**
+     * i default di un gruppo di siti esterni da riavviare, sezione riavvii: della configurazione
+     *
+     * credenziali          il file json delle credenziali Azure, solo sul server che riavvia ( vedi uptimeAzureCredenziali() )
+     * siti                 gli host, fra gli esterni, che devono essere tutti giù perché si riavvii
+     * giu_minuti           minuti di down confermato di tutti i siti prima di riavviare
+     * max_ogni_minuti      minuti minimi fra due riavvii
+     * avviso_dopo_minuti   minuti dopo il riavvio oltre i quali, se è ancora giù, si avvisa noi e il referente
+     * secco                true: scrive nel registro riavvierei, senza chiamare Azure e senza mail
+     * referente            chi avvisare se il riavvio non basta; senza, i referenti abilitati dei siti
+     */
+    define( 'UPTIME_RIAVVIO', array(
+        'credenziali'           => NULL,
+        'siti'                  => array(),
+        'giu_minuti'            => 10,
+        'max_ogni_minuti'       => 60,
+        'avviso_dopo_minuti'    => 15,
+        'secco'                 => false,
+        'referente'             => array()
+    ) );
+
+    /**
      * legge e completa la configurazione del cluster
      *
      * Completa i campi facoltativi coi default e la cartella dei dati con la barra finale. Il campo deploy:, che
@@ -129,6 +155,7 @@
             'smtp'      => array(),
             'avvisa'    => array(),
             'esterni'   => array(),
+            'riavvii'   => array(),
             'profili'   => array( '*' ),
             'assenza'   => 5
         ), $conf );
@@ -919,5 +946,185 @@
             return false;
 
         }
+
+    }
+
+    /**
+     * decide cosa fare del riavvio di un gruppo di siti esterni che stanno sulla stessa macchina
+     *
+     * Il gruppo scatta solo se tutti i suoi siti sono giù confermati ( globale 'giu' ) da giu_minuti minuti di fila,
+     * contati dal primo giro in cui lo sono tutti; dopo un riavvio non se ne fa un altro nello stesso periodo di down,
+     * che si chiude solo quando i siti tornano tutti su, e comunque non prima di max_ogni_minuti dal precedente. Se
+     * avviso_dopo_minuti dopo il riavvio i siti non sono ancora tutti su, si avvisa una volta sola, senza ritentare.
+     *
+     * Lo stato del gruppo ha giu_dal ( il primo giro coi siti tutti giù ), riavviato ( il riavvio del periodo in
+     * corso ), ultimo ( l'ultimo riavvio, che regola il massimo ) e avvisato ( l'avviso del periodo è partito ).
+     *
+     * @param   array       $gruppo         il gruppo, completato coi default di UPTIME_RIAVVIO
+     * @param   array       $stato          lo stato del gruppo al giro precedente, vuoto al primo
+     * @param   array       $vista          la vista di questo giro, dopo il consenso
+     * @param   int         $ora            il timestamp del giro
+     *
+     * @return  array                       lo stato nuovo, e l'azione: 'riavvia', 'ancora-giu', 'risolto' o NULL
+     *
+     */
+    function uptimeRiavvio( $gruppo, $stato, $vista, $ora ) {
+
+        $stato = array_replace( array( 'giu_dal' => NULL, 'riavviato' => NULL, 'ultimo' => NULL, 'avvisato' => false ), (array) $stato );
+        $azione = NULL;
+
+        // tutti giù confermati, o tutti su; un sito che non è nella vista non è né l'uno né l'altro
+        $giu = $su = ! empty( $gruppo['siti'] );
+        foreach( (array) $gruppo['siti'] as $h ) {
+            $g = isset( $vista[ $h ]['globale'] ) ? $vista[ $h ]['globale'] : NULL;
+            $giu = $giu && ( $g === 'giu' );
+            $su = $su && ( $g === 'su' );
+        }
+
+        $stato['giu_dal'] = $giu ? ( ( $stato['giu_dal'] === NULL ) ? $ora : $stato['giu_dal'] ) : NULL;
+
+        if( $stato['riavviato'] !== NULL ) {
+            if( $su ) {
+                $azione = 'risolto';
+                $stato['riavviato'] = NULL;
+                $stato['avvisato'] = false;
+            } elseif( ! $stato['avvisato'] && $ora - $stato['riavviato'] >= $gruppo['avviso_dopo_minuti'] * 60 ) {
+                $azione = 'ancora-giu';
+                $stato['avvisato'] = true;
+            }
+        } elseif( $giu && $ora - $stato['giu_dal'] >= $gruppo['giu_minuti'] * 60
+            && ( $stato['ultimo'] === NULL || $ora - $stato['ultimo'] >= $gruppo['max_ogni_minuti'] * 60 ) ) {
+            $azione = 'riavvia';
+            $stato['riavviato'] = $stato['ultimo'] = $ora;
+            $stato['avvisato'] = false;
+        }
+
+        return array( $stato, $azione );
+
+    }
+
+    /**
+     * legge le credenziali Azure di un gruppo da riavviare
+     *
+     * Il file sta solo sul server che deve riavviare, fuori dal repository, root:root 600: un server che non lo legge
+     * non riavvia, e così su un cluster la macchina la riavvia un server solo. Oltre alle chiavi obbligatorie può
+     * avere login e management, gli indirizzi di base delle API, che servono solo ai test per puntare a un Azure finto.
+     *
+     * @param   string      $file           il file json delle credenziali
+     *
+     * @return  array|null                  le credenziali, NULL se il file non si legge o manca una chiave
+     *
+     */
+    function uptimeAzureCredenziali( $file ) {
+
+        $c = ( ! empty( $file ) && is_readable( $file ) ) ? json_decode( file_get_contents( $file ), true ) : NULL;
+
+        if( ! is_array( $c ) ) {
+            return NULL;
+        }
+
+        foreach( array( 'tenant', 'client_id', 'client_secret', 'subscription', 'resource_group', 'vm' ) as $k ) {
+            if( empty( $c[ $k ] ) ) {
+                return NULL;
+            }
+        }
+
+        return array_replace( array(
+            'login'         => 'https://login.microsoftonline.com',
+            'management'    => 'https://management.azure.com'
+        ), $c );
+
+    }
+
+    /**
+     * chiede ad Azure il token di un service principal, col flusso client_credentials
+     *
+     * @param   array       $c              le credenziali, da uptimeAzureCredenziali()
+     * @param   string      $errore         riceve il motivo, se il token non arriva; non contiene mai il segreto
+     *
+     * @return  string|null                 il token, NULL se non arriva
+     *
+     */
+    function uptimeAzureToken( $c, &$errore = NULL ) {
+
+        $ch = curl_init( rtrim( $c['login'], '/' ) . '/' . rawurlencode( $c['tenant'] ) . '/oauth2/v2.0/token' );
+        curl_setopt_array( $ch, array(
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_TIMEOUT         => 20,
+            CURLOPT_POST            => true,
+            CURLOPT_POSTFIELDS      => http_build_query( array(
+                'grant_type'        => 'client_credentials',
+                'client_id'         => $c['client_id'],
+                'client_secret'     => $c['client_secret'],
+                'scope'             => 'https://management.azure.com/.default'
+            ) )
+        ) );
+        $r = json_decode( (string) curl_exec( $ch ), true );
+        $codice = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+        $errore = curl_error( $ch );
+        curl_close( $ch );
+
+        if( $codice == 200 && ! empty( $r['access_token'] ) ) {
+            $errore = NULL;
+            return $r['access_token'];
+        }
+
+        // NOTA si riporta il codice d'errore di Azure e non la risposta intera, che non si sa cosa contenga
+        $errore = 'token: ' . ( $codice ? 'codice ' . $codice : $errore ) . ( isset( $r['error'] ) ? ' ' . $r['error'] : '' );
+        return NULL;
+
+    }
+
+    /**
+     * legge lo stato di una macchina virtuale Azure, o la riavvia
+     *
+     * Lo stato è quello di instanceView, p.es. PowerState/running; il riavvio è asincrono, e Azure lo accetta con 202.
+     *
+     * @param   array       $c              le credenziali, da uptimeAzureCredenziali()
+     * @param   string      $token          il token, da uptimeAzureToken()
+     * @param   string      $azione         'stato' o 'riavvia'
+     * @param   string      $errore         riceve il motivo, se la chiamata non riesce
+     *
+     * @return  string|int|null             per 'stato' lo stato, per 'riavvia' il codice HTTP, NULL se non riesce
+     *
+     */
+    function uptimeAzureVm( $c, $token, $azione, &$errore = NULL ) {
+
+        $url = rtrim( $c['management'], '/' ) . '/subscriptions/' . rawurlencode( $c['subscription'] )
+            . '/resourceGroups/' . rawurlencode( $c['resource_group'] ) . '/providers/Microsoft.Compute/virtualMachines/'
+            . rawurlencode( $c['vm'] ) . ( ( $azione === 'riavvia' ) ? '/restart' : '/instanceView' ) . '?api-version=2023-03-01';
+
+        $ch = curl_init( $url );
+        curl_setopt_array( $ch, array(
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_TIMEOUT         => 30,
+            CURLOPT_HTTPHEADER      => array( 'Authorization: Bearer ' . $token )
+        ) );
+        if( $azione === 'riavvia' ) {
+            curl_setopt( $ch, CURLOPT_POST, true );
+            curl_setopt( $ch, CURLOPT_POSTFIELDS, '' );
+        }
+        $r = json_decode( (string) curl_exec( $ch ), true );
+        $codice = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+        $errore = curl_error( $ch );
+        curl_close( $ch );
+
+        if( $azione === 'riavvia' ) {
+            $errore = ( $codice == 202 ) ? NULL : 'riavvio: ' . ( $codice ? 'codice ' . $codice : $errore );
+            return $codice ? $codice : NULL;
+        }
+
+        if( $codice == 200 && isset( $r['statuses'] ) ) {
+            $errore = NULL;
+            $stati = array();
+            foreach( $r['statuses'] as $s ) {
+                $stati[] = $s['code'];
+            }
+            $potenza = preg_grep( '/^PowerState\//', $stati );
+            return empty( $potenza ) ? implode( ', ', $stati ) : reset( $potenza );
+        }
+
+        $errore = 'stato: ' . ( $codice ? 'codice ' . $codice : $errore );
+        return NULL;
 
     }

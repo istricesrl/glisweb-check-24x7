@@ -26,6 +26,7 @@
             $this->assertSame( 4, $conf['paralleli'] );
             $this->assertSame( array(), $conf['esterni'] );
             $this->assertSame( array( '*' ), $conf['profili'] );
+            $this->assertSame( array(), $conf['riavvii'] );
 
             // senza server: la configurazione non vale
             file_put_contents( $file, "token: x\n" );
@@ -284,6 +285,89 @@
             $this->assertSame( 'nessun destinatario', $errore );
             $this->assertFalse( uptimeAvvisa( array( 'host' => '127.0.0.1', 'port' => 1, 'from' => 'uptime@example.com' ), array( 'noi@example.com' ), 'oggetto', 'corpo', $errore ) );
             $this->assertNotEmpty( $errore );
+
+        }
+
+    
+
+        // uptimeRiavvio() -> dieci minuti di down di tutti i siti, un riavvio per periodo, avviso dopo quindici, mai ritentare
+        public function testRiavvio() {
+
+            $g = array_replace( UPTIME_RIAVVIO, array( 'siti' => array( 'a.example.com', 'b.example.com' ) ) );
+            $giu = array( 'a.example.com' => array( 'globale' => 'giu' ), 'b.example.com' => array( 'globale' => 'giu' ) );
+            $su = array( 'a.example.com' => array( 'globale' => 'su' ), 'b.example.com' => array( 'globale' => 'su' ) );
+            $t = 1000000;
+
+            // uno solo giù, giù non confermato, un sito assente dalla vista: niente
+            list( $s, $a ) = uptimeRiavvio( $g, array(), array( 'a.example.com' => array( 'globale' => 'giu' ), 'b.example.com' => array( 'globale' => 'su' ) ), $t );
+            $this->assertNull( $a );
+            $this->assertNull( $s['giu_dal'] );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, array( 'a.example.com' => array( 'globale' => 'giu' ), 'b.example.com' => array( 'globale' => 'nonconfermato' ) ), $t );
+            $this->assertNull( $a );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, array( 'a.example.com' => array( 'globale' => 'giu' ) ), $t );
+            $this->assertNull( $a );
+            $this->assertNull( $s['giu_dal'] );
+
+            // tutti giù: si conta da qui, e si riavvia a dieci minuti, non prima
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t );
+            $this->assertSame( $t, $s['giu_dal'] );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 599 );
+            $this->assertNull( $a );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 600 );
+            $this->assertSame( 'riavvia', $a );
+            $this->assertSame( $t + 600, $s['riavviato'] );
+            $this->assertSame( $t + 600, $s['ultimo'] );
+
+            // ancora giù: l'avviso a quindici minuti dal riavvio, una volta sola, e nessun altro riavvio nemmeno dopo due ore
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 600 + 899 );
+            $this->assertNull( $a );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 600 + 900 );
+            $this->assertSame( 'ancora-giu', $a );
+            $this->assertTrue( $s['avvisato'] );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 600 + 960 );
+            $this->assertNull( $a );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 600 + 7200 );
+            $this->assertNull( $a );
+
+            // tutti su: il periodo si chiude, l'ultimo riavvio resta
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $su, $t + 600 + 7260 );
+            $this->assertSame( 'risolto', $a );
+            $this->assertNull( $s['riavviato'] );
+            $this->assertNull( $s['giu_dal'] );
+            $this->assertSame( $t + 600, $s['ultimo'] );
+
+            // un down nuovo poco dopo un riavvio aspetta che passino i sessanta minuti dal precedente
+            list( $s, $a ) = uptimeRiavvio( $g, array( 'ultimo' => $t ), $giu, $t + 60 );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 660 );
+            $this->assertNull( $a );
+            list( $s, $a ) = uptimeRiavvio( $g, $s, $giu, $t + 3600 );
+            $this->assertSame( 'riavvia', $a );
+
+            // un gruppo senza siti non scatta mai
+            list( $s, $a ) = uptimeRiavvio( UPTIME_RIAVVIO, array( 'giu_dal' => $t ), $giu, $t + 9999 );
+            $this->assertNull( $a );
+
+        }
+
+        // uptimeAzureCredenziali() -> tutte le chiavi, o niente; gli indirizzi di Azure di default
+        public function testAzureCredenziali() {
+
+            $file = tempnam( sys_get_temp_dir(), 'azure' );
+            $c = array( 'tenant' => 't', 'client_id' => 'i', 'client_secret' => 's', 'subscription' => 'u', 'resource_group' => 'g', 'vm' => 'v' );
+            file_put_contents( $file, json_encode( $c ) );
+            $letto = uptimeAzureCredenziali( $file );
+            $this->assertSame( 'v', $letto['vm'] );
+            $this->assertSame( 'https://login.microsoftonline.com', $letto['login'] );
+            $this->assertSame( 'https://management.azure.com', $letto['management'] );
+
+            unset( $c['client_secret'] );
+            file_put_contents( $file, json_encode( $c ) );
+            $this->assertNull( uptimeAzureCredenziali( $file ) );
+            file_put_contents( $file, 'non json' );
+            $this->assertNull( uptimeAzureCredenziali( $file ) );
+            unlink( $file );
+            $this->assertNull( uptimeAzureCredenziali( $file ) );
+            $this->assertNull( uptimeAzureCredenziali( NULL ) );
 
         }
 

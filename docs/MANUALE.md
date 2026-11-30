@@ -289,6 +289,7 @@ campo          | obbligatorio | cosa
 `escludi`      | no           | gli host da non controllare, qualunque cosa dicano deploy e host
 `profili`      | no           | i modelli dei profili da controllare, di default `[ "*" ]`, tutti; vedi [quali profili si controllano](#quali-profili-si-controllano)
 `esterni`      | no           | i siti esterni, vedi sotto
+`riavvii`      | no           | il riavvio automatico delle macchine Azure degli esterni, vedi [il riavvio automatico](#il-riavvio-automatico)
 
 Il token si genera una volta sola, per esempio con `openssl rand -hex 32`, e si copia uguale su tutti i server; non
 va scritto in nessun file versionato né in nessun documento. Il campo `deploy:` delle versioni nel framework non
@@ -350,6 +351,54 @@ al giorno; `--secco` stampa l'impronta e i server da cui diverge.
 
 L'elenco degli esterni sta **solo** negli yaml dei server: non va mai scritto nel repository, che è pubblico.
 
+il riavvio automatico
+---------------------
+Quando i siti esterni di una macchina virtuale Azure sono giù, il giro può riavviare la macchina. Si configura in
+`riavvii:`, un gruppo per macchina, col nome che compare negli eventi e negli avvisi:
+
+```
+riavvii:
+  macchina-esterni:
+    credenziali: /etc/glisweb/<file delle credenziali>.json
+    siti: [ "www.example.org", "shop.example.org" ]
+    secco: true
+```
+
+campo                | default | significato
+---------------------|---------|-----------------------------------------------------------------------------------
+`credenziali`        | —       | il file json delle credenziali Azure; dove non c'è, il gruppo si ignora
+`siti`               | —       | gli esterni della macchina: si riavvia solo se sono **tutti** giù
+`giu_minuti`         | `10`    | minuti di down confermato, di fila, prima di riavviare
+`max_ogni_minuti`    | `60`    | minuti minimi fra due riavvii della stessa macchina
+`avviso_dopo_minuti` | `15`    | minuti dopo il riavvio oltre i quali, se è ancora giù, si avvisa
+`secco`              | `false` | scrive `riavvierei` nel registro senza chiamare Azure e senza mandare mail
+`referente`          | —       | chi avvisare se il riavvio non basta; se manca, i referenti abilitati dei siti
+
+Le regole:
+
+- scatta solo su down **confermato** dal cluster, come gli avvisi, e solo se lo sono tutti i siti del gruppo: un sito
+  giù da solo è un problema del sito, non della macchina;
+- un riavvio per periodo di down: se 15 minuti dopo è ancora giù si avvisa noi e il referente, una volta sola, e
+  **non si ritenta**; il periodo si chiude quando i siti tornano tutti su ( evento `risolto` );
+- un riavvio che fallisce ( token rifiutato, Azure che non risponde 202 ) conta lo stesso come fatto: lo dice la mail
+  a noi, e non si martella Azure una volta al minuto;
+- lo stato ( da quando è giù, l'ultimo riavvio, se si è già avvisato ) sta in `riavvii.json` della cartella dei
+  dati, così regge ai riavvii del servizio.
+
+Riavvia **un nodo solo**: quello su cui c'è il file delle credenziali. Gli altri hanno lo stesso gruppo nello yaml
+( la configurazione resta uguale su tutti ), ma senza file lo ignorano, e la macchina non si riavvia due volte.
+
+Il file delle credenziali è un json con `tenant`, `client_id`, `client_secret`, `subscription`, `resource_group` e
+`vm`, `root:root` `600`, e non si versiona; se manca una chiave il gruppo si ignora. Il service principal deve
+poter leggere la macchina e il suo `instanceView` e riavviarla, nient'altro. Il giro chiede il token
+`client_credentials` a `login.microsoftonline.com` con scope `https://management.azure.com/.default`, legge lo
+stato della macchina, fa `POST …/virtualMachines/<vm>/restart` ( `api-version=2023-03-01`, atteso 202 ) e rilegge
+lo stato: l'evento `riavvio` del registro porta il codice, lo stato prima e dopo e l'eventuale errore. Il segreto
+non finisce mai nel registro, nell'uscita né negli avvisi.
+
+Si attiva prima con `secco: true` e si guarda nel registro che i `riavvierei` arrivino quando devono; il riavvio
+vero di prova su una macchina in produzione si decide prima, non lo fa il giro da solo.
+
 avvisi
 ======
 Gli avvisi partono via SMTP diretto con PHPMailer, non da una coda: quella delle mail di un sito vive nel suo
@@ -367,6 +416,8 @@ il sito torna su                               | chi era stato avvisato: noi, e 
 certificato in scadenza                        | noi, una volta al giorno
 un server non risolve nessuno dei suoi siti    | noi, una volta al giorno
 la sezione `esterni:` diverge fra i server     | noi, una volta al giorno
+la macchina di un gruppo `riavvii:` è riavviata | noi, anche se il riavvio non è riuscito
+ancora giù dopo `avviso_dopo_minuti` dal riavvio | noi e il referente, una volta sola
 risposta lenta                                 | nessuno: solo il registro
 
 Un down non confermato non avvisa nessuno, né noi né il referente. Ne segue che un cluster di un server solo non
@@ -391,8 +442,8 @@ prove a mano
 ------------
 - `bin/check --secco` stampa una riga per sito ( host, stato, fallimenti, tempo, giorni del certificato, errore ),
   poi gli host scartati col motivo ( `profilo DEV`, `profilo nessuno`, `dns` ), le viste ricevute dagli altri
-  server, l'impronta degli esterni, gli eventi e gli avvisi che il giro produrrebbe. Non scrive niente e non manda
-  niente;
+  server, l'impronta degli esterni, gli eventi e gli avvisi che il giro produrrebbe. Non scrive niente, non manda
+  niente e non riavvia niente;
 - `bin/check --prova-avviso` manda la mail di prova a `avvisa.noi`;
 - `bin/check --config FILE` legge un'altra configurazione: serve a provare senza toccare quella vera.
 
@@ -472,8 +523,11 @@ I test sono due gruppi:
   ( su, codice sbagliato, testo assente, timeout ) e il giro completo con `bin/check` su una configurazione
   temporanea: un sito che cade e viene confermato da un secondo server, uno che resta su, un terzo server che non
   risponde e la mail sola del secondo parere che manca, la divergenza degli esterni, il registro, `--secco` che non
-  scrive, il ritorno su; e un down che vede un server solo, che va nel registro senza mail. L'SMTP punta a una
-  porta chiusa, quindi gli avvisi falliscono e si leggono nell'errore standard.
+  scrive, il ritorno su; e un down che vede un server solo, che va nel registro senza mail. Il router fa anche da
+  Azure finto ( token, `instanceView`, `restart` ), e il giro prova il riavvio: un nodo senza credenziali che non
+  fa niente, la modalità a secco, il riavvio con lo stato prima e dopo, l'avviso dopo 15 minuti senza un secondo
+  tentativo, il ritorno su, e un segreto rifiutato. L'SMTP punta a una porta chiusa, quindi gli avvisi falliscono e
+  si leggono nell'errore standard.
 
 Ogni modifica porta il suo test, nello stesso commit, e aggiorna questo manuale. Il repository è **pubblico**: niente
 segreti, niente token, niente nomi o indirizzi di clienti, niente elenco degli esterni, nemmeno negli esempi e nei
@@ -498,6 +552,11 @@ deploy cercati in `dev`, `stable` e `test`                   | la produzione sta
 `/status/uptime` pubblico solo OK/KO, vista solo col token   | i nomi dei clienti non si espongono
 controlli quattro alla volta                                 | lanciati tutti insieme, venti siti dello stesso server rispondevano in 8-10 secondi
 home dei deploy non aggiornati: va bene sotto il 500         | la home di un gestionale è spesso un redirect o un 404
+riavvio automatico delle macchine Azure degli esterni ( 30/11/2026 ) | decisione di Fabio del 12/11: una macchina bloccata si rimette in piedi senza aspettare qualcuno
+riavvio solo con tutti i siti del gruppo giù e confermati    | un sito giù da solo non è la macchina, e un down visto da un server solo non basta
+un riavvio per periodo di down, mai ritentato                | se un riavvio non basta il problema è altrove, e ci vuole una persona
+un nodo solo riavvia: quello col file delle credenziali      | niente doppio riavvio, e la configurazione resta uguale su tutti i server
+credenziali Azure in un file a parte, non nello yaml         | lo yaml lo legge anche Apache ( `640 root:www-data` ), il segreto Azure solo root
 scarto degli host non pubblici nel DNS                       | i vhost di prova solo locali davano falsi down
 lento con l'isteresi, non con la mediana                     | stesso schema del down, e non triplica le richieste; un DEV a freddo dava falsi lenti
 il lento non manda mail                                      | è un'informazione, non un'emergenza

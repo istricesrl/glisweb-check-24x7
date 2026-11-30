@@ -11,6 +11,10 @@ progetto e avvisa per mail chi lo amministra, e il referente del sito solo se ab
 confermati: quello che vede un server solo va nel registro, e se un server del cluster smette di rispondere lo dice
 una mail sola al giorno.
 
+Per i siti esterni che stanno su una macchina virtuale Azure può anche **riavviare la macchina**, quando i suoi siti
+sono giù confermati da dieci minuti: al massimo una volta all'ora, da un nodo solo, e con una modalità a secco che
+scrive soltanto cosa farebbe. Se il riavvio non basta avvisa e non ritenta.
+
 Sta in un progetto suo, e non dentro un deploy, perché **un controllo di uptime non deve dipendere da quello che
 controlla**: un timer appoggiato a un deploy muore con un aggiornamento notturno sbagliato di quel deploy. Dei deploy
 legge solo `/status/uptime`, `etc/uptime.yaml` ed `etc/uptime/<host>.yaml`, che il framework fornisce.
@@ -57,7 +61,9 @@ vendor/bin/phpunit
 ## sicurezza
 
 Il repository è pubblico: token, credenziali SMTP, indirizzi e l'elenco dei siti esterni stanno solo in
-`/etc/glisweb/uptime.yaml` di ogni server ( `root:www-data`, `640` ), mai qui. La vista di un server, che contiene
+`/etc/glisweb/uptime.yaml` di ogni server ( `root:www-data`, `640` ), mai qui. Le credenziali Azure per i riavvii
+stanno in un file a parte, `root:root` `600`, che lo yaml nomina soltanto; il segreto non finisce mai nel registro né
+negli avvisi. La vista di un server, che contiene
 i nomi dei siti, si vede solo col token del cluster.
 
 ## licenza

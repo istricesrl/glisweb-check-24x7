@@ -36,3 +36,15 @@ esterni:
     avvisa:
       referente: [ "<indirizzo del referente>" ]
       abilitato: true
+# il riavvio automatico di una macchina Azure quando i suoi siti esterni sono giu', per gruppo; il file delle
+# credenziali ( json con tenant, client_id, client_secret, subscription, resource_group, vm; root:root 600 ) sta
+# solo sul nodo che deve riavviare: dove manca il gruppo si ignora. Prima si prova con secco: true
+# riavvii:
+#   macchina-esterni:
+#     credenziali: /etc/glisweb/<file delle credenziali>.json
+#     siti: [ "www.example.org" ]
+#     giu_minuti: 10
+#     max_ogni_minuti: 60
+#     avviso_dopo_minuti: 15
+#     secco: true
+#     # referente: [ "<indirizzo del referente>" ]

@@ -10,13 +10,14 @@
      * Legge la configurazione del cluster da /etc/glisweb/uptime.yaml, prende le viste degli altri server, controlla i
      * siti glisweb di questo server e quelli che gli altri pubblicano, decide chi è giù, scrive il registro e il
      * DOWNTIME.md dei progetti coinvolti e manda gli avvisi. La vista di questo server resta in stato.json, nella
-     * cartella dei dati, e www/vista.php la serve agli altri server del cluster.
+     * cartella dei dati, e www/vista.php la serve agli altri server del cluster. Se la configurazione ha dei riavvii,
+     * riavvia la macchina Azure di un gruppo di siti esterni tutti giù, col suo stato in riavvii.json.
      *
      * opzioni
      * =======
      * opzione              | effetto
      * ---------------------|---------------------------------------------------------------
-     * --secco              | controlla e stampa, senza scrivere niente e senza avvisare
+     * --secco              | controlla e stampa, senza scrivere niente, senza avvisare e senza riavviare
      * --prova-avviso       | manda una mail di prova agli indirizzi avvisa.noi e si ferma
      * --config FILE        | legge la configurazione da FILE invece che da /etc/glisweb/uptime.yaml
      *
@@ -305,6 +306,84 @@
         $isolamento = isset( $prima['isolamento'] ) ? $prima['isolamento'] : NULL;
     }
 
+    // riavvii: la macchina Azure di un gruppo di esterni tutti giù si riavvia, ma solo dal server che ne legge le
+    // credenziali, così su un cluster la riavvia uno solo; a secco, del giro o del gruppo, si scrive riavvierei
+    $riavvii = is_file( $cartella . 'riavvii.json' ) ? (array) json_decode( file_get_contents( $cartella . 'riavvii.json' ), true ) : array();
+    foreach( $conf['riavvii'] as $nome => $g ) {
+
+        $g = array_replace( UPTIME_RIAVVIO, (array) $g );
+        $cred = uptimeAzureCredenziali( $g['credenziali'] );
+        if( $cred === NULL ) {
+            unset( $riavvii[ $nome ] );
+            continue;
+        }
+
+        list( $riavvii[ $nome ], $azione ) = uptimeRiavvio( $g, isset( $riavvii[ $nome ] ) ? $riavvii[ $nome ] : array(), $vista, $ora );
+        if( $azione === NULL ) {
+            continue;
+        }
+
+        $r = array( 'evento' => $azione, 'sito' => $nome, 'ora' => date( 'c', $ora ), 'siti' => array_values( (array) $g['siti'] ) );
+        $elenco = implode( ', ', $r['siti'] );
+
+        if( $azione === 'risolto' ) {
+            $eventi[] = $r;
+            continue;
+        }
+
+        if( $secco || ! empty( $g['secco'] ) ) {
+            if( $azione === 'riavvia' ) {
+                $r['evento'] = 'riavvierei';
+            }
+            $r['secco'] = true;
+            $eventi[] = $r;
+            continue;
+        }
+
+        // NOTA un riavvio fallito conta lo stesso come fatto: non si ritenta a ogni giro contro un'API che rifiuta
+        $errore = NULL;
+        $token = uptimeAzureToken( $cred, $errore );
+        $r['prima'] = ( $token === NULL ) ? NULL : uptimeAzureVm( $cred, $token, 'stato', $nessuno );
+
+        if( $azione === 'riavvia' ) {
+            $r['evento'] = 'riavvio';
+            $r['codice'] = ( $token === NULL ) ? NULL : uptimeAzureVm( $cred, $token, 'riavvia', $errore );
+            $r['dopo'] = ( $errore === NULL ) ? uptimeAzureVm( $cred, $token, 'stato', $nessuno ) : NULL;
+            $r['errore'] = $errore;
+            $eventi[] = $r;
+            $corpo = 'Siti giù da ' . $g['giu_minuti'] . ' minuti, confermati dal cluster: ' . $elenco . '.' . PHP_EOL
+                . 'Macchina ' . $cred['vm'] . ': ' . ( $errore === NULL ? 'riavvio chiesto ad Azure ( ' . $r['codice'] . ' )' : 'riavvio NON riuscito ( ' . $errore . ' )' ) . '.' . PHP_EOL
+                . 'Stato prima: ' . $r['prima'] . ', dopo: ' . $r['dopo'] . '.' . PHP_EOL
+                . 'Se fra ' . $g['avviso_dopo_minuti'] . ' minuti è ancora giù si avvisa di nuovo, senza ritentare.' . PHP_EOL;
+            $posta[] = array( $noi, '[uptime] ' . $nome . ': ' . ( $errore === NULL ? 'macchina riavviata' : 'riavvio NON riuscito' ), $corpo );
+            continue;
+        }
+
+        // ancora giù dopo il riavvio: a noi, e al referente del gruppo o a quelli dei siti
+        $r['errore'] = $errore;
+        $eventi[] = $r;
+        $quando = date( 'd/m/Y H:i', $riavvii[ $nome ]['riavviato'] );
+        $posta[] = array( $noi, '[uptime] ' . $nome . ': ancora giù dopo il riavvio',
+            'I siti ' . $elenco . ' sono ancora giù dopo il riavvio automatico delle ' . $quando . '.' . PHP_EOL
+            . 'Stato della macchina ' . $cred['vm'] . ': ' . ( $r['prima'] === NULL ? 'non letto ( ' . $errore . ' )' : $r['prima'] ) . '.' . PHP_EOL
+            . 'Non si ritenta: serve un intervento a mano.' . PHP_EOL );
+        $referente = (array) $g['referente'];
+        if( empty( $referente ) ) {
+            foreach( (array) $g['siti'] as $h ) {
+                $avvisa = array_replace( $conf['avvisa'], isset( $siti[ $h ]['avvisa'] ) ? (array) $siti[ $h ]['avvisa'] : array() );
+                if( ! empty( $avvisa['abilitato'] ) && ! empty( $avvisa['referente'] ) ) {
+                    $referente = array_merge( $referente, (array) $avvisa['referente'] );
+                }
+            }
+        }
+        if( ! empty( $referente ) ) {
+            $posta[] = array( array_values( array_unique( $referente ) ), '[uptime] ' . $elenco . ' non raggiungibile',
+                'I siti ' . $elenco . ' non rispondono, e il riavvio automatico della macchina delle ' . $quando . ' non è bastato.' . PHP_EOL
+                . 'Ce ne stiamo occupando.' . PHP_EOL );
+        }
+
+    }
+
     // a secco si stampa e ci si ferma
     if( $secco ) {
         foreach( $vista as $h => $v ) {
@@ -330,6 +409,11 @@
     if( ! is_dir( $cartella ) ) {
         mkdir( $cartella, 0750, true );
         @chgrp( $cartella, 'www-data' );
+    }
+
+    // lo stato dei riavvii, solo dove c'è qualcosa da riavviare
+    if( ! empty( $conf['riavvii'] ) ) {
+        file_put_contents( $cartella . 'riavvii.json', json_encode( $riavvii, JSON_PRETTY_PRINT ), LOCK_EX );
     }
 
     // la vista di questo server, per gli altri: pubblica solo i siti propri, così un sito tolto non resta in giro

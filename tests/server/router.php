@@ -7,6 +7,9 @@
      * /ok                              un sito su, che risponde OK
      * /lento                           un sito su che risponde OK dopo un secondo e mezzo
      * /altro                           la vista finta di un altro server, il file di TEST_ALTRO
+     * /azure-login/<tenant>/...        il token di un Azure finto, solo col segreto segreto-di-prova
+     * /azure/.../instanceView          lo stato della macchina dell'Azure finto, PowerState/running
+     * /azure/.../restart               il riavvio dell'Azure finto: 202, e una riga nel file di TEST_AZURE
      * tutto il resto                   404
      *
      */
@@ -23,6 +26,25 @@
     } elseif( $percorso === '/altro' && getenv( 'TEST_ALTRO' ) && is_readable( getenv( 'TEST_ALTRO' ) ) ) {
         header( 'Content-type: application/json' );
         readfile( getenv( 'TEST_ALTRO' ) );
+    } elseif( preg_match( '#^/azure-login/[^/]+/oauth2/v2\.0/token$#', $percorso ) && $_SERVER['REQUEST_METHOD'] === 'POST' ) {
+        header( 'Content-type: application/json' );
+        if( isset( $_POST['client_secret'], $_POST['grant_type'] ) && $_POST['client_secret'] === 'segreto-di-prova' && $_POST['grant_type'] === 'client_credentials' ) {
+            echo json_encode( array( 'access_token' => 'token-azure-di-prova', 'token_type' => 'Bearer' ) );
+        } else {
+            http_response_code( 401 );
+            echo json_encode( array( 'error' => 'invalid_client' ) );
+        }
+    } elseif( preg_match( '#^/azure/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Compute/virtualMachines/[^/]+/(instanceView|restart)$#', $percorso, $m ) ) {
+        header( 'Content-type: application/json' );
+        if( ! isset( $_SERVER['HTTP_AUTHORIZATION'] ) || $_SERVER['HTTP_AUTHORIZATION'] !== 'Bearer token-azure-di-prova' ) {
+            http_response_code( 401 );
+            echo json_encode( array( 'error' => array( 'code' => 'InvalidAuthenticationToken' ) ) );
+        } elseif( $m[1] === 'restart' && $_SERVER['REQUEST_METHOD'] === 'POST' ) {
+            file_put_contents( getenv( 'TEST_AZURE' ), 'restart' . PHP_EOL, FILE_APPEND );
+            http_response_code( 202 );
+        } else {
+            echo json_encode( array( 'statuses' => array( array( 'code' => 'ProvisioningState/succeeded' ), array( 'code' => 'PowerState/running' ) ) ) );
+        }
     } else {
         http_response_code( 404 );
         echo 'non trovato';

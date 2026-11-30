@@ -22,6 +22,7 @@
         private static $cartella;
         private static $config;
         private static $altro;
+        private static $azure;
 
         // il server integrato e la configurazione temporanea
         public static function setUpBeforeClass(): void {
@@ -31,6 +32,7 @@
             mkdir( self::$cartella . 'radice', 0750, true );
             self::$config = self::$cartella . 'uptime.yaml';
             self::$altro = self::$cartella . 'altro.json';
+            self::$azure = self::$cartella . 'azure.log';
 
             $s = stream_socket_server( 'tcp://127.0.0.1:0' );
             $porta = parse_url( 'tcp://' . stream_socket_get_name( $s, false ), PHP_URL_PORT );
@@ -45,7 +47,7 @@
                 'exec ' . escapeshellarg( PHP_BINARY ) . ' -S 127.0.0.1:' . $porta . ' ' . escapeshellarg( __DIR__ . '/server/router.php' ),
                 array( 1 => array( 'file', '/dev/null', 'w' ), 2 => array( 'file', '/dev/null', 'w' ) ),
                 $pipe, NULL,
-                array_merge( getenv(), array( 'GLISWEB_CHECK_CONFIG' => self::$config, 'TEST_ALTRO' => self::$altro ) )
+                array_merge( getenv(), array( 'GLISWEB_CHECK_CONFIG' => self::$config, 'TEST_ALTRO' => self::$altro, 'TEST_AZURE' => self::$azure ) )
             );
 
             for( $i = 0; $i < 50 && @file_get_contents( self::$url . '/ok' ) !== 'OK'; $i++ ) {
@@ -64,7 +66,7 @@
         }
 
         // la configurazione del cluster di prova: giu.test punta a $giu, il resto è fisso
-        private static function scriviConfig( $giu, $doppio = false ) {
+        private static function scriviConfig( $giu, $doppio = false, $riavvii = array() ) {
 
             file_put_contents( self::$config, yaml_emit( array(
                 'server'    => 'test1',
@@ -82,7 +84,8 @@
                 'esterni'   => array_merge( array(
                     'giu.test'  => array( 'url' => self::$url . $giu, 'timeout' => 2 ),
                     'su.test'   => array( 'url' => self::$url . '/ok', 'testo' => 'OK', 'timeout' => 2 )
-                ), ( $doppio ) ? array( 'giu2.test' => array( 'url' => self::$url . $doppio, 'timeout' => 2 ) ) : array() )
+                ), ( $doppio ) ? array( 'giu2.test' => array( 'url' => self::$url . $doppio, 'timeout' => 2 ) ) : array() ),
+                'riavvii'   => $riavvii
             ) ) );
 
         }
@@ -308,6 +311,108 @@
             list( $uscita, $out, $err ) = $this->giro();
             $this->assertSame( 1, substr_count( $err, 'avviso non inviato: [uptime] esterni: di nuovo tutto su dopo' ) );
             $this->assertStringNotContainsString( 'giu.test di nuovo su', $err );
+
+        }
+
+    
+
+        // il riavvio: un nodo senza credenziali non fa niente, a secco riavvierei, poi il riavvio vero su Azure finto,
+        // l'avviso se non basta, nessun secondo tentativo, e risolto quando torna su
+        public function testRiavvio() {
+
+            @unlink( self::$cartella . 'dati/stato.json' );
+            @unlink( self::$cartella . 'dati/registro.jsonl' );
+            @unlink( self::$cartella . 'dati/riavvii.json' );
+            @unlink( self::$azure );
+            file_put_contents( self::$altro, json_encode( array( 'server' => 'test2', 'impronta' => uptimeImpronta( array() ), 'siti' => array(),
+                'vista' => array( 'giu.test' => array( 'locale' => 'giu' ) ) ) ) );
+            $credenziali = self::$cartella . 'azure.json';
+            file_put_contents( $credenziali, json_encode( array( 'tenant' => 'tenant-di-prova', 'client_id' => 'id-di-prova',
+                'client_secret' => 'segreto-di-prova', 'subscription' => 'sub-di-prova', 'resource_group' => 'gruppo-di-prova',
+                'vm' => 'vm-di-prova', 'login' => self::$url . '/azure-login', 'management' => self::$url . '/azure' ) ) );
+            $gruppo = array( 'credenziali' => self::$cartella . 'assenti.json', 'siti' => array( 'giu.test' ), 'giu_minuti' => 0,
+                'secco' => true, 'referente' => array( 'referente@example.com' ) );
+
+            // senza credenziali, come su un nodo che non deve riavviare: solo il down
+            self::scriviConfig( '/assente', false, array( 'macchina' => $gruppo ) );
+            $this->giro();
+            $this->giro();
+            list( $uscita, $out ) = $this->giro();
+            $this->assertSame( 0, $uscita );
+            $this->assertSame( "inizio giu.test\n", $out );
+
+            // a secco: riavvierei, senza chiamare Azure e senza mail
+            $gruppo['credenziali'] = $credenziali;
+            self::scriviConfig( '/assente', false, array( 'macchina' => $gruppo ) );
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( "riavvierei macchina\n", $out );
+            $this->assertStringNotContainsString( 'macchina', $err );
+            $this->assertFileDoesNotExist( self::$azure );
+            $registro = array_map( 'json_decode', file( self::$cartella . 'dati/registro.jsonl' ) );
+            $this->assertTrue( end( $registro )->secco );
+
+            // il riavvio vero: stato prima e dopo nel registro, 202, avviso a noi; il segreto non esce mai
+            $gruppo['secco'] = false;
+            self::scriviConfig( '/assente', false, array( 'macchina' => $gruppo ) );
+            unlink( self::$cartella . 'dati/riavvii.json' );
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( "riavvio macchina\n", $out );
+            $this->assertStringContainsString( '[uptime] macchina: macchina riavviata', $err );
+            $registro = array_map( 'json_decode', file( self::$cartella . 'dati/registro.jsonl' ) );
+            $r = end( $registro );
+            $this->assertSame( 202, $r->codice );
+            $this->assertSame( 'PowerState/running', $r->prima );
+            $this->assertSame( 'PowerState/running', $r->dopo );
+            $this->assertNull( $r->errore );
+            $this->assertSame( array( 'giu.test' ), $r->siti );
+            $this->assertSame( 1, substr_count( file_get_contents( self::$azure ), 'restart' ) );
+            $this->assertStringNotContainsString( 'segreto-di-prova', file_get_contents( self::$cartella . 'dati/registro.jsonl' ) . $out . $err );
+
+            // ancora giù, ma prima dei quindici minuti: niente
+            list( $uscita, $out ) = $this->giro();
+            $this->assertSame( '', $out );
+
+            // quindici minuti dopo: avviso a noi e al referente, una volta sola, e nessun secondo riavvio
+            $stato = json_decode( file_get_contents( self::$cartella . 'dati/riavvii.json' ), true );
+            $stato['macchina']['riavviato'] -= 16 * 60;
+            file_put_contents( self::$cartella . 'dati/riavvii.json', json_encode( $stato ) );
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( "ancora-giu macchina\n", $out );
+            $this->assertStringContainsString( '[uptime] macchina: ancora giù dopo il riavvio', $err );
+            $this->assertStringContainsString( '[uptime] giu.test non raggiungibile', $err );
+            list( $uscita, $out ) = $this->giro();
+            $this->assertSame( '', $out );
+            $this->assertSame( 1, substr_count( file_get_contents( self::$azure ), 'restart' ) );
+
+            // torna su: fine del down e del periodo di riavvio
+            self::scriviConfig( '/ok', false, array( 'macchina' => $gruppo ) );
+            list( $uscita, $out ) = $this->giro();
+            $this->assertSame( "fine giu.test\nrisolto macchina\n", $out );
+
+        }
+
+        // un segreto sbagliato: il riavvio non riesce, lo si dice, e conta lo stesso come fatto
+        public function testRiavvioRifiutato() {
+
+            @unlink( self::$cartella . 'dati/stato.json' );
+            @unlink( self::$cartella . 'dati/riavvii.json' );
+            @unlink( self::$azure );
+            $credenziali = self::$cartella . 'azure.json';
+            $c = json_decode( file_get_contents( $credenziali ), true );
+            $c['client_secret'] = 'segreto-sbagliato';
+            file_put_contents( $credenziali, json_encode( $c ) );
+            self::scriviConfig( '/assente', false, array( 'macchina' => array( 'credenziali' => $credenziali, 'siti' => array( 'giu.test' ), 'giu_minuti' => 0 ) ) );
+
+            $this->giro();
+            $this->giro();
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( "inizio giu.test\nriavvio macchina\n", $out );
+            $this->assertStringContainsString( '[uptime] macchina: riavvio NON riuscito', $err );
+            $registro = array_map( 'json_decode', file( self::$cartella . 'dati/registro.jsonl' ) );
+            $this->assertSame( 'token: codice 401 invalid_client', end( $registro )->errore );
+            $this->assertFileDoesNotExist( self::$azure );
+            list( $uscita, $out ) = $this->giro();
+            $this->assertSame( '', $out );
 
         }
 
