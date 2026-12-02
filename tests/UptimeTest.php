@@ -395,7 +395,7 @@
 
             $this->assertSame( '+393330000000', uptimeSmsNumero( '333 000 0000' ) );
             $this->assertSame( '+393330000000', uptimeSmsNumero( '+39 333-0000000' ) );
-            $this->assertSame( '+41791234567', uptimeSmsNumero( '0041 79 123 45 67' ) );
+            $this->assertSame( '+41790000000', uptimeSmsNumero( '0041 79 000 00 00' ) );
 
         }
 
