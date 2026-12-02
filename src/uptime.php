@@ -127,6 +127,17 @@
     ) );
 
     /**
+     * i default della sezione sms: della configurazione, l'SMS via Skebby quando un riavvio automatico fallisce
+     *
+     * credenziali          il file json delle credenziali Skebby, fuori dal repository ( vedi uptimeSmsCredenziali() )
+     * numeri               i numeri da avvisare, uguali su tutti i server del cluster
+     */
+    define( 'UPTIME_SMS', array(
+        'credenziali'           => NULL,
+        'numeri'                => array()
+    ) );
+
+    /**
      * legge e completa la configurazione del cluster
      *
      * Completa i campi facoltativi coi default e la cartella dei dati con la barra finale. Il campo deploy:, che
@@ -156,6 +167,7 @@
             'avvisa'    => array(),
             'esterni'   => array(),
             'riavvii'   => array(),
+            'sms'       => array(),
             'profili'   => array( '*' ),
             'assenza'   => 5
         ), $conf );
@@ -1126,5 +1138,146 @@
 
         $errore = 'stato: ' . ( $codice ? 'codice ' . $codice : $errore );
         return NULL;
+
+    }
+
+    /**
+     * legge le credenziali Skebby per gli SMS
+     *
+     * Il file sta fuori dal repository, root:root 600, e lo yaml ne dice solo il percorso: un server che non lo legge
+     * non manda SMS, e quelli che nascono lì li manda un altro server del cluster ( vedi uptimeSmsMittente() ). Oltre
+     * a username e password può avere url, l'indirizzo di base dell'API, che serve ai test per puntare a uno Skebby
+     * finto, e message_type, il tipo di messaggio; la chiave type, se c'è, è quella del framework e non si usa.
+     *
+     * @param   string      $file           il file json delle credenziali
+     *
+     * @return  array|null                  le credenziali, NULL se il file non si legge o manca una chiave
+     *
+     */
+    function uptimeSmsCredenziali( $file ) {
+
+        $c = ( ! empty( $file ) && is_readable( $file ) ) ? json_decode( file_get_contents( $file ), true ) : NULL;
+
+        if( ! is_array( $c ) || empty( $c['username'] ) || empty( $c['password'] ) ) {
+            return NULL;
+        }
+
+        return array_replace( array(
+            'url'           => 'https://api.skebby.it/API/v1.0/REST/',
+            'message_type'  => 'TI'
+        ), $c );
+
+    }
+
+    /**
+     * porta un numero di telefono nel formato internazionale che vuole Skebby, p.es. +393330000000
+     *
+     * @param   string      $numero         il numero, con o senza prefisso, spazi e trattini
+     *
+     * @return  string                      il numero col + e il prefisso internazionale, +39 se non ce l'ha
+     *
+     */
+    function uptimeSmsNumero( $numero ) {
+
+        $n = preg_replace( '/[^0-9+]/', '', (string) $numero );
+
+        if( substr( $n, 0, 2 ) === '00' ) {
+            return '+' . substr( $n, 2 );
+        }
+
+        return ( substr( $n, 0, 1 ) === '+' ) ? $n : '+39' . $n;
+
+    }
+
+    /**
+     * manda un SMS via l'API REST di Skebby: login, poi invio
+     *
+     * Il login è in HTTP Basic e risponde user_key;session_key, che l'invio vuole negli header. Lo user-agent va
+     * esplicito: Skebby risponde 403 a quello di default di alcuni client ( 02/12/2026 ).
+     *
+     * @param   array       $c              le credenziali, da uptimeSmsCredenziali()
+     * @param   array       $numeri         i numeri, normalizzati con uptimeSmsNumero()
+     * @param   string      $testo          il testo del messaggio
+     * @param   string      $errore         riceve il motivo, se l'invio non riesce; non contiene mai la password
+     *
+     * @return  bool                        true se Skebby ha accettato il messaggio
+     *
+     */
+    function uptimeSms( $c, $numeri, $testo, &$errore = NULL ) {
+
+        $base = rtrim( $c['url'], '/' ) . '/';
+
+        $ch = curl_init( $base . 'login' );
+        curl_setopt_array( $ch, array(
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_TIMEOUT         => 20,
+            CURLOPT_USERPWD         => $c['username'] . ':' . $c['password'],
+            CURLOPT_USERAGENT       => 'glisweb-check-24x7'
+        ) );
+        $chiavi = explode( ';', trim( (string) curl_exec( $ch ) ) );
+        $codice = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+        $errore = curl_error( $ch );
+        curl_close( $ch );
+
+        if( $codice != 200 || count( $chiavi ) < 2 ) {
+            $errore = 'sms login: ' . ( $codice ? 'codice ' . $codice : $errore );
+            return false;
+        }
+
+        $ch = curl_init( $base . 'sms' );
+        curl_setopt_array( $ch, array(
+            CURLOPT_RETURNTRANSFER  => true,
+            CURLOPT_TIMEOUT         => 20,
+            CURLOPT_USERAGENT       => 'glisweb-check-24x7',
+            CURLOPT_POST            => true,
+            CURLOPT_POSTFIELDS      => json_encode( array(
+                'returnCredits'     => false,
+                'recipient'         => array_values( array_map( 'uptimeSmsNumero', (array) $numeri ) ),
+                'message'           => $testo,
+                'message_type'      => $c['message_type']
+            ) ),
+            CURLOPT_HTTPHEADER      => array( 'Content-type: application/json', 'user_key: ' . $chiavi[0], 'Session_key: ' . $chiavi[1] )
+        ) );
+        $r = json_decode( (string) curl_exec( $ch ), true );
+        $codice = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+        $errore = curl_error( $ch );
+        curl_close( $ch );
+
+        if( ( $codice == 200 || $codice == 201 ) && isset( $r['result'] ) && $r['result'] === 'OK' ) {
+            $errore = NULL;
+            return true;
+        }
+
+        $errore = 'sms invio: ' . ( $codice ? 'codice ' . $codice : $errore ) . ( isset( $r['result'] ) ? ' ' . $r['result'] : '' );
+        return false;
+
+    }
+
+    /**
+     * sceglie il server del cluster che manda gli SMS nati su un server senza credenziali Skebby
+     *
+     * È il primo in ordine alfabetico fra quelli che le hanno e che danno la vista, così l'SMS parte una volta sola;
+     * se quello sparisce, tocca al successivo.
+     *
+     * @param   string      $io             il nome di questo server
+     * @param   bool        $puo            se questo server ha le credenziali e i numeri
+     * @param   array       $altri          le viste degli altri server, NULL per chi non l'ha data
+     *
+     * @return  string|null                 il nome del server, NULL se nessuno può
+     *
+     */
+    function uptimeSmsMittente( $io, $puo, $altri ) {
+
+        $nomi = $puo ? array( $io ) : array();
+
+        foreach( $altri as $nome => $a ) {
+            if( $a !== NULL && ! empty( $a['sms']['puo'] ) ) {
+                $nomi[] = $nome;
+            }
+        }
+
+        sort( $nomi );
+
+        return empty( $nomi ) ? NULL : $nomi[0];
 
     }

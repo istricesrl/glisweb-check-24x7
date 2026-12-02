@@ -290,6 +290,7 @@ campo          | obbligatorio | cosa
 `profili`      | no           | i modelli dei profili da controllare, di default `[ "*" ]`, tutti; vedi [quali profili si controllano](#quali-profili-si-controllano)
 `esterni`      | no           | i siti esterni, vedi sotto
 `riavvii`      | no           | il riavvio automatico delle macchine Azure degli esterni, vedi [il riavvio automatico](#il-riavvio-automatico)
+`sms`          | no           | l'SMS quando il riavvio automatico fallisce, vedi [l'SMS se il riavvio fallisce](#lsms-se-il-riavvio-fallisce)
 
 Il token si genera una volta sola, per esempio con `openssl rand -hex 32`, e si copia uguale su tutti i server; non
 va scritto in nessun file versionato né in nessun documento. Il campo `deploy:` delle versioni nel framework non
@@ -399,6 +400,43 @@ non finisce mai nel registro, nell'uscita né negli avvisi.
 Si attiva prima con `secco: true` e si guarda nel registro che i `riavvierei` arrivino quando devono; il riavvio
 vero di prova su una macchina in produzione si decide prima, non lo fa il giro da solo.
 
+### l'SMS se il riavvio fallisce
+
+Quando il riavvio automatico fallisce, oltre alla mail parte un SMS via Skebby. I casi sono due:
+
+- Azure rifiuta il riavvio ( token, stato o `restart` in errore ): `uptime: <gruppo> riavvio NON riuscito ( <errore> ),
+  siti giu: …`;
+- dopo `avviso_dopo_minuti` dal riavvio i siti sono ancora giù: `uptime: <gruppo> ancora giu dopo il riavvio delle
+  <ora>, serve un intervento a mano: …`.
+
+Un riavvio riuscito non manda SMS. **Un SMS per episodio** ( il gruppo e l'ora del riavvio ): se il riavvio è
+rifiutato e poi i siti restano giù, l'SMS è uno solo, e la seconda notizia arriva per mail. La modalità a secco non
+manda mai SMS. Si configura in un blocco suo:
+
+```
+sms:
+  credenziali: /etc/glisweb/sms-skebby.json
+  numeri: [ "<numero>", "<numero>" ]
+```
+
+Il file delle credenziali è un json `root:root` `600` con `type` ( `skebby` ), `username`, `password` e, facoltativi,
+`url` ( di default `https://api.skebby.it/API/v1.0/REST/` ) e `message_type` ( di default `TI` ); senza `username` o
+`password` si fa come se non ci fosse. I numeri si scrivono anche con gli spazi: `00` diventa `+`, e senza prefisso
+si mette `+39`. Numeri e password non si versionano, e non finiscono nel registro né nell'uscita.
+
+Il blocco `sms:` è **uguale su tutti i nodi**, ma il file può stare su uno solo, e il riavvio lo fa il nodo delle
+credenziali Azure, che può essere un altro. Per questo l'SMS viaggia nella vista: un nodo senza credenziali Skebby
+mette i suoi episodi in `sms.pendenti` di `stato.json`, e il primo in ordine alfabetico fra i nodi che le hanno
+( `sms.puo` ) li manda e li segna in `sms.inviati`; un episodio già negli inviati di qualcuno non si rimanda, quindi
+niente doppioni. I pendenti scadono dopo 24 ore, gli inviati dopo 48. L'SMS parte dopo la mail, e un suo errore non
+la blocca: l'invio fallito si segna lo stesso come fatto, **non si ritenta**, e il motivo va nell'errore standard
+( `sms non inviato: <episodio> ( <errore> )` ).
+
+L'API è la REST di Skebby: `GET login` con Basic auth, che risponde `user_key;session_key`, poi `POST sms` con le due
+chiavi negli header `user_key` e `Session_key` e il json `returnCredits`, `recipient` ( `+39…` ), `message`,
+`message_type`, senza `sender`; si accetta 200 o 201 con `result` `OK`. Le richieste vanno con curl e uno
+user-agent esplicito ( `glisweb-check-24x7` ): con quello di default di alcuni client Skebby risponde 403.
+
 avvisi
 ======
 Gli avvisi partono via SMTP diretto con PHPMailer, non da una coda: quella delle mail di un sito vive nel suo
@@ -418,6 +456,8 @@ un server non risolve nessuno dei suoi siti    | noi, una volta al giorno
 la sezione `esterni:` diverge fra i server     | noi, una volta al giorno
 la macchina di un gruppo `riavvii:` è riavviata | noi, anche se il riavvio non è riuscito
 ancora giù dopo `avviso_dopo_minuti` dal riavvio | noi e il referente, una volta sola
+Azure rifiuta il riavvio                       | SMS ai `numeri`, oltre alla mail, uno per episodio
+ancora giù dopo il riavvio                     | SMS ai `numeri`, se l'episodio non l'ha già avuto
 risposta lenta                                 | nessuno: solo il registro
 
 Un down non confermato non avvisa nessuno, né noi né il referente. Ne segue che un cluster di un server solo non
@@ -526,7 +566,10 @@ I test sono due gruppi:
   scrive, il ritorno su; e un down che vede un server solo, che va nel registro senza mail. Il router fa anche da
   Azure finto ( token, `instanceView`, `restart` ), e il giro prova il riavvio: un nodo senza credenziali che non
   fa niente, la modalità a secco, il riavvio con lo stato prima e dopo, l'avviso dopo 15 minuti senza un secondo
-  tentativo, il ritorno su, e un segreto rifiutato. L'SMTP punta a una porta chiusa, quindi gli avvisi falliscono e
+  tentativo, il ritorno su, e un segreto rifiutato. Fa anche da Skebby finto ( `login` con Basic auth, `sms` con le
+  chiavi negli header ), e il giro prova l'SMS: nessuno su un riavvio riuscito, uno solo per episodio, i numeri
+  normalizzati, l'inoltro dal nodo senza credenziali a quello che le ha, la password sbagliata che non blocca e non
+  si stampa, e il pendente scaduto. L'SMTP punta a una porta chiusa, quindi gli avvisi falliscono e
   si leggono nell'errore standard.
 
 Ogni modifica porta il suo test, nello stesso commit, e aggiorna questo manuale. Il repository è **pubblico**: niente
@@ -558,6 +601,8 @@ un riavvio per periodo di down, mai ritentato                | se un riavvio non
 un nodo solo riavvia: quello col file delle credenziali      | niente doppio riavvio, e la configurazione resta uguale su tutti i server
 credenziali Azure in un file a parte, non nello yaml         | lo yaml lo legge anche Apache ( `640 root:www-data` ), il segreto Azure solo root
 scarto degli host non pubblici nel DNS                       | i vhost di prova solo locali davano falsi down
+SMS via Skebby solo se il riavvio fallisce ( 02/12/2026 )    | decisione di Fabio: la mail può non essere letta in tempo, e se il riavvio non basta ci vuole una persona subito
+SMS uno per episodio, inoltrato nella vista al nodo con le credenziali | la configurazione resta uguale su tutti i nodi, il segreto su uno solo, e niente doppioni
 lento con l'isteresi, non con la mediana                     | stesso schema del down, e non triplica le richieste; un DEV a freddo dava falsi lenti
 il lento non manda mail                                      | è un'informazione, non un'emergenza
 avvisi via SMTP diretto, senza ritentativi                   | la coda vive nel database del sito; un ritentativo al minuto sarebbe peggio

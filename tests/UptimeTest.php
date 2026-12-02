@@ -371,4 +371,44 @@
 
         }
 
+        // uptimeSmsCredenziali() -> username e password, o niente; indirizzo e tipo di messaggio di default
+        public function testSmsCredenziali() {
+
+            $file = tempnam( sys_get_temp_dir(), 'sms' );
+            file_put_contents( $file, json_encode( array( 'type' => 'skebby', 'username' => 'u', 'password' => 'p' ) ) );
+            $letto = uptimeSmsCredenziali( $file );
+            $this->assertSame( 'https://api.skebby.it/API/v1.0/REST/', $letto['url'] );
+            $this->assertSame( 'TI', $letto['message_type'] );
+
+            file_put_contents( $file, json_encode( array( 'username' => 'u' ) ) );
+            $this->assertNull( uptimeSmsCredenziali( $file ) );
+            file_put_contents( $file, 'non json' );
+            $this->assertNull( uptimeSmsCredenziali( $file ) );
+            unlink( $file );
+            $this->assertNull( uptimeSmsCredenziali( $file ) );
+            $this->assertNull( uptimeSmsCredenziali( NULL ) );
+
+        }
+
+        // uptimeSmsNumero() -> +39 se manca il prefisso, 00 diventa +, spazi e trattini via
+        public function testSmsNumero() {
+
+            $this->assertSame( '+393330000000', uptimeSmsNumero( '333 000 0000' ) );
+            $this->assertSame( '+393330000000', uptimeSmsNumero( '+39 333-0000000' ) );
+            $this->assertSame( '+41791234567', uptimeSmsNumero( '0041 79 123 45 67' ) );
+
+        }
+
+        // uptimeSmsMittente() -> il primo in ordine alfabetico fra chi può e dà la vista
+        public function testSmsMittente() {
+
+            $puo = array( 'sms' => array( 'puo' => true ) );
+            $this->assertSame( 'web02', uptimeSmsMittente( 'web03', true, array( 'web02' => $puo ) ) );
+            $this->assertSame( 'web03', uptimeSmsMittente( 'web03', true, array( 'web02' => NULL ) ) );
+            $this->assertSame( 'web03', uptimeSmsMittente( 'web03', true, array( 'web02' => array( 'sms' => array( 'puo' => false ) ) ) ) );
+            $this->assertSame( 'web03', uptimeSmsMittente( 'web02', false, array( 'web03' => $puo ) ) );
+            $this->assertNull( uptimeSmsMittente( 'web02', false, array( 'web03' => array( 'siti' => array() ) ) ) );
+
+        }
+
     }

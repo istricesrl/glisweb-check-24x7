@@ -23,6 +23,7 @@
         private static $config;
         private static $altro;
         private static $azure;
+        private static $sms;
 
         // il server integrato e la configurazione temporanea
         public static function setUpBeforeClass(): void {
@@ -33,6 +34,7 @@
             self::$config = self::$cartella . 'uptime.yaml';
             self::$altro = self::$cartella . 'altro.json';
             self::$azure = self::$cartella . 'azure.log';
+            self::$sms = self::$cartella . 'sms.log';
 
             $s = stream_socket_server( 'tcp://127.0.0.1:0' );
             $porta = parse_url( 'tcp://' . stream_socket_get_name( $s, false ), PHP_URL_PORT );
@@ -47,7 +49,7 @@
                 'exec ' . escapeshellarg( PHP_BINARY ) . ' -S 127.0.0.1:' . $porta . ' ' . escapeshellarg( __DIR__ . '/server/router.php' ),
                 array( 1 => array( 'file', '/dev/null', 'w' ), 2 => array( 'file', '/dev/null', 'w' ) ),
                 $pipe, NULL,
-                array_merge( getenv(), array( 'GLISWEB_CHECK_CONFIG' => self::$config, 'TEST_ALTRO' => self::$altro, 'TEST_AZURE' => self::$azure ) )
+                array_merge( getenv(), array( 'GLISWEB_CHECK_CONFIG' => self::$config, 'TEST_ALTRO' => self::$altro, 'TEST_AZURE' => self::$azure, 'TEST_SMS' => self::$sms ) )
             );
 
             for( $i = 0; $i < 50 && @file_get_contents( self::$url . '/ok' ) !== 'OK'; $i++ ) {
@@ -66,7 +68,7 @@
         }
 
         // la configurazione del cluster di prova: giu.test punta a $giu, il resto è fisso
-        private static function scriviConfig( $giu, $doppio = false, $riavvii = array() ) {
+        private static function scriviConfig( $giu, $doppio = false, $riavvii = array(), $sms = array() ) {
 
             file_put_contents( self::$config, yaml_emit( array(
                 'server'    => 'test1',
@@ -85,7 +87,8 @@
                     'giu.test'  => array( 'url' => self::$url . $giu, 'timeout' => 2 ),
                     'su.test'   => array( 'url' => self::$url . '/ok', 'testo' => 'OK', 'timeout' => 2 )
                 ), ( $doppio ) ? array( 'giu2.test' => array( 'url' => self::$url . $doppio, 'timeout' => 2 ) ) : array() ),
-                'riavvii'   => $riavvii
+                'riavvii'   => $riavvii,
+                'sms'       => $sms
             ) ) );
 
         }
@@ -99,6 +102,24 @@
             $err = stream_get_contents( $pipe[2] );
 
             return array( proc_close( $p ), $out, $err );
+
+        }
+
+        // la sezione sms: della configurazione, con le credenziali dello Skebby finto o con una password sbagliata
+        private static function configSms( $password = 'password-di-prova' ) {
+
+            $file = self::$cartella . 'sms-skebby.json';
+            file_put_contents( $file, json_encode( array( 'type' => 'skebby', 'url' => self::$url . '/skebby/',
+                'username' => 'utente-di-prova', 'password' => $password ) ) );
+
+            return array( 'credenziali' => $file, 'numeri' => array( '333 000 0001', '+39 333 000 0002' ) );
+
+        }
+
+        // gli SMS arrivati allo Skebby finto
+        private function smsInviati() {
+
+            return is_file( self::$sms ) ? array_map( function( $r ) { return json_decode( $r, true ); }, file( self::$sms, FILE_IGNORE_NEW_LINES ) ) : array();
 
         }
 
@@ -351,9 +372,11 @@
             $registro = array_map( 'json_decode', file( self::$cartella . 'dati/registro.jsonl' ) );
             $this->assertTrue( end( $registro )->secco );
 
+            $this->assertSame( array(), $this->smsInviati() );
+
             // il riavvio vero: stato prima e dopo nel registro, 202, avviso a noi; il segreto non esce mai
             $gruppo['secco'] = false;
-            self::scriviConfig( '/assente', false, array( 'macchina' => $gruppo ) );
+            self::scriviConfig( '/assente', false, array( 'macchina' => $gruppo ), self::configSms() );
             unlink( self::$cartella . 'dati/riavvii.json' );
             list( $uscita, $out, $err ) = $this->giro();
             $this->assertSame( "riavvio macchina\n", $out );
@@ -367,6 +390,7 @@
             $this->assertSame( array( 'giu.test' ), $r->siti );
             $this->assertSame( 1, substr_count( file_get_contents( self::$azure ), 'restart' ) );
             $this->assertStringNotContainsString( 'segreto-di-prova', file_get_contents( self::$cartella . 'dati/registro.jsonl' ) . $out . $err );
+            $this->assertSame( array(), $this->smsInviati() );
 
             // ancora giù, ma prima dei quindici minuti: niente
             list( $uscita, $out ) = $this->giro();
@@ -380,14 +404,23 @@
             $this->assertSame( "ancora-giu macchina\n", $out );
             $this->assertStringContainsString( '[uptime] macchina: ancora giù dopo il riavvio', $err );
             $this->assertStringContainsString( '[uptime] giu.test non raggiungibile', $err );
+            $sms = $this->smsInviati();
+            $this->assertCount( 1, $sms );
+            $this->assertSame( array( '+393330000001', '+393330000002' ), $sms[0]['recipient'] );
+            $this->assertSame( 'TI', $sms[0]['message_type'] );
+            $this->assertArrayNotHasKey( 'sender', $sms[0] );
+            $this->assertStringContainsString( 'macchina ancora giu dopo il riavvio', $sms[0]['message'] );
+            $this->assertStringNotContainsString( 'sms non inviato', $err );
             list( $uscita, $out ) = $this->giro();
             $this->assertSame( '', $out );
             $this->assertSame( 1, substr_count( file_get_contents( self::$azure ), 'restart' ) );
+            $this->assertCount( 1, $this->smsInviati() );
 
             // torna su: fine del down e del periodo di riavvio
             self::scriviConfig( '/ok', false, array( 'macchina' => $gruppo ) );
             list( $uscita, $out ) = $this->giro();
             $this->assertSame( "fine giu.test\nrisolto macchina\n", $out );
+            $this->assertCount( 1, $this->smsInviati() );
 
         }
 
@@ -397,11 +430,12 @@
             @unlink( self::$cartella . 'dati/stato.json' );
             @unlink( self::$cartella . 'dati/riavvii.json' );
             @unlink( self::$azure );
+            @unlink( self::$sms );
             $credenziali = self::$cartella . 'azure.json';
             $c = json_decode( file_get_contents( $credenziali ), true );
             $c['client_secret'] = 'segreto-sbagliato';
             file_put_contents( $credenziali, json_encode( $c ) );
-            self::scriviConfig( '/assente', false, array( 'macchina' => array( 'credenziali' => $credenziali, 'siti' => array( 'giu.test' ), 'giu_minuti' => 0 ) ) );
+            self::scriviConfig( '/assente', false, array( 'macchina' => array( 'credenziali' => $credenziali, 'siti' => array( 'giu.test' ), 'giu_minuti' => 0 ) ), self::configSms() );
 
             $this->giro();
             $this->giro();
@@ -411,8 +445,71 @@
             $registro = array_map( 'json_decode', file( self::$cartella . 'dati/registro.jsonl' ) );
             $this->assertSame( 'token: codice 401 invalid_client', end( $registro )->errore );
             $this->assertFileDoesNotExist( self::$azure );
+            $sms = $this->smsInviati();
+            $this->assertCount( 1, $sms );
+            $this->assertStringContainsString( 'macchina riavvio NON riuscito ( token: codice 401 invalid_client )', $sms[0]['message'] );
+            $this->assertStringNotContainsString( 'segreto-sbagliato', $sms[0]['message'] );
             list( $uscita, $out ) = $this->giro();
             $this->assertSame( '', $out );
+
+            // quindici minuti dopo è ancora giù: la mail sì, il secondo SMS no, l'episodio è lo stesso
+            $stato = json_decode( file_get_contents( self::$cartella . 'dati/riavvii.json' ), true );
+            $stato['macchina']['riavviato'] -= 16 * 60;
+            $stato['macchina']['sms'] -= 16 * 60;
+            file_put_contents( self::$cartella . 'dati/riavvii.json', json_encode( $stato ) );
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( "ancora-giu macchina\n", $out );
+            $this->assertStringContainsString( '[uptime] macchina: ancora giù dopo il riavvio', $err );
+            $this->assertCount( 1, $this->smsInviati() );
+
+        }
+
+        // l'SMS di un server senza credenziali Skebby resta pendente in stato.json e lo manda, una volta, il primo che le ha
+        public function testSmsInoltro() {
+
+            @unlink( self::$cartella . 'dati/stato.json' );
+            @unlink( self::$cartella . 'dati/riavvii.json' );
+            @unlink( self::$sms );
+            $episodio = array( 'testo' => 'uptime: macchina ancora giu, da test2', 'ora' => time() );
+            file_put_contents( self::$altro, json_encode( array( 'server' => 'test2', 'impronta' => uptimeImpronta( array() ), 'siti' => array(),
+                'vista' => array(), 'sms' => array( 'puo' => false, 'pendenti' => array( 'macchina@123' => $episodio ), 'inviati' => array() ) ) ) );
+
+            // senza credenziali test1 non lo manda, e dice di non poterlo fare
+            $sms = self::configSms();
+            $sms['credenziali'] = self::$cartella . 'assenti.json';
+            self::scriviConfig( '/ok', false, array(), $sms );
+            $this->giro();
+            $stato = json_decode( file_get_contents( self::$cartella . 'dati/stato.json' ), true );
+            $this->assertFalse( $stato['sms']['puo'] );
+            $this->assertSame( array(), $this->smsInviati() );
+
+            // con una password sbagliata ci prova, lo dice nell'errore standard senza la password, e non ritenta
+            self::scriviConfig( '/ok', false, array(), self::configSms( 'password-sbagliata' ) );
+            list( $uscita, $out, $err ) = $this->giro();
+            $this->assertSame( 0, $uscita );
+            $this->assertSame( '', $out );
+            $this->assertStringContainsString( 'sms non inviato: macchina@123 ( sms login: codice 401 )', $err );
+            $this->assertStringNotContainsString( 'password-sbagliata', $err );
+            @unlink( self::$cartella . 'dati/stato.json' );
+
+            // con le credenziali lo manda, una volta sola, e lo segna inviato per test2
+            self::scriviConfig( '/ok', false, array(), self::configSms() );
+            $this->giro();
+            $this->giro();
+            $sms = $this->smsInviati();
+            $this->assertCount( 1, $sms );
+            $this->assertSame( $episodio['testo'], $sms[0]['message'] );
+            $stato = json_decode( file_get_contents( self::$cartella . 'dati/stato.json' ), true );
+            $this->assertTrue( $stato['sms']['puo'] );
+            $this->assertArrayHasKey( 'macchina@123', $stato['sms']['inviati'] );
+
+            // un pendente di più di un giorno non parte più
+            @unlink( self::$cartella . 'dati/stato.json' );
+            $episodio['ora'] -= 2 * 86400;
+            file_put_contents( self::$altro, json_encode( array( 'server' => 'test2', 'impronta' => uptimeImpronta( array() ), 'siti' => array(),
+                'vista' => array(), 'sms' => array( 'puo' => false, 'pendenti' => array( 'macchina@456' => $episodio ), 'inviati' => array() ) ) ) );
+            $this->giro();
+            $this->assertCount( 1, $this->smsInviati() );
 
         }
 

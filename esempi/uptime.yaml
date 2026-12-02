@@ -48,3 +48,9 @@ esterni:
 #     avviso_dopo_minuti: 15
 #     secco: true
 #     # referente: [ "<indirizzo del referente>" ]
+# l'SMS quando il riavvio automatico fallisce ( Azure lo rifiuta, o i siti sono ancora giu' dopo avviso_dopo_minuti ):
+# uno per episodio, mai a secco, oltre alla mail. Il blocco e' uguale su tutti i nodi; il file delle credenziali
+# Skebby ( json con type, url, username, password; root:root 600 ) sta su uno almeno, e l'SMS lo manda chi ce l'ha
+# sms:
+#   credenziali: /etc/glisweb/sms-skebby.json
+#   numeri: [ "<numero>", "<numero>" ]

@@ -10,6 +10,8 @@
      * /azure-login/<tenant>/...        il token di un Azure finto, solo col segreto segreto-di-prova
      * /azure/.../instanceView          lo stato della macchina dell'Azure finto, PowerState/running
      * /azure/.../restart               il riavvio dell'Azure finto: 202, e una riga nel file di TEST_AZURE
+     * /skebby/login                     il login di uno Skebby finto, solo con utente-di-prova:password-di-prova e uno user-agent
+     * /skebby/sms                      l'invio dello Skebby finto: 201, e la richiesta in una riga del file di TEST_SMS
      * tutto il resto                   404
      *
      */
@@ -44,6 +46,22 @@
             http_response_code( 202 );
         } else {
             echo json_encode( array( 'statuses' => array( array( 'code' => 'ProvisioningState/succeeded' ), array( 'code' => 'PowerState/running' ) ) ) );
+        }
+    } elseif( $percorso === '/skebby/login' ) {
+        $utente = isset( $_SERVER['PHP_AUTH_USER'] ) ? $_SERVER['PHP_AUTH_USER'] . ':' . $_SERVER['PHP_AUTH_PW'] : NULL;
+        if( $utente === 'utente-di-prova:password-di-prova' && ! empty( $_SERVER['HTTP_USER_AGENT'] ) ) {
+            echo 'chiave-utente;chiave-sessione';
+        } else {
+            http_response_code( 401 );
+        }
+    } elseif( $percorso === '/skebby/sms' && $_SERVER['REQUEST_METHOD'] === 'POST' ) {
+        header( 'Content-type: application/json' );
+        if( isset( $_SERVER['HTTP_USER_KEY'], $_SERVER['HTTP_SESSION_KEY'] ) && $_SERVER['HTTP_USER_KEY'] === 'chiave-utente' && $_SERVER['HTTP_SESSION_KEY'] === 'chiave-sessione' ) {
+            file_put_contents( getenv( 'TEST_SMS' ), json_encode( json_decode( file_get_contents( 'php://input' ), true ) ) . PHP_EOL, FILE_APPEND );
+            http_response_code( 201 );
+            echo json_encode( array( 'result' => 'OK', 'order_id' => 'ordine-di-prova' ) );
+        } else {
+            http_response_code( 401 );
         }
     } else {
         http_response_code( 404 );

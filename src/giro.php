@@ -309,6 +309,12 @@
     // riavvii: la macchina Azure di un gruppo di esterni tutti giù si riavvia, ma solo dal server che ne legge le
     // credenziali, così su un cluster la riavvia uno solo; a secco, del giro o del gruppo, si scrive riavvierei
     $riavvii = is_file( $cartella . 'riavvii.json' ) ? (array) json_decode( file_get_contents( $cartella . 'riavvii.json' ), true ) : array();
+
+    // SMS: solo quando il riavvio automatico fallisce, uno per episodio ( la chiave è gruppo@ora del riavvio )
+    $sms = array_replace( UPTIME_SMS, (array) $conf['sms'] );
+    $smsCred = empty( $sms['numeri'] ) ? NULL : uptimeSmsCredenziali( $sms['credenziali'] );
+    $messaggi = array();
+
     foreach( $conf['riavvii'] as $nome => $g ) {
 
         $g = array_replace( UPTIME_RIAVVIO, (array) $g );
@@ -356,6 +362,10 @@
                 . 'Stato prima: ' . $r['prima'] . ', dopo: ' . $r['dopo'] . '.' . PHP_EOL
                 . 'Se fra ' . $g['avviso_dopo_minuti'] . ' minuti è ancora giù si avvisa di nuovo, senza ritentare.' . PHP_EOL;
             $posta[] = array( $noi, '[uptime] ' . $nome . ': ' . ( $errore === NULL ? 'macchina riavviata' : 'riavvio NON riuscito' ), $corpo );
+            if( $errore !== NULL ) {
+                $messaggi[ $nome . '@' . $riavvii[ $nome ]['riavviato'] ] = substr( 'uptime: ' . $nome . ' riavvio NON riuscito ( ' . $errore . ' ), siti giu: ' . $elenco, 0, 300 );
+                $riavvii[ $nome ]['sms'] = $riavvii[ $nome ]['riavviato'];
+            }
             continue;
         }
 
@@ -363,6 +373,11 @@
         $r['errore'] = $errore;
         $eventi[] = $r;
         $quando = date( 'd/m/Y H:i', $riavvii[ $nome ]['riavviato'] );
+        // NOTA se il riavvio era già fallito l'SMS è partito allora: un episodio, un SMS
+        if( ! isset( $riavvii[ $nome ]['sms'] ) || $riavvii[ $nome ]['sms'] !== $riavvii[ $nome ]['riavviato'] ) {
+            $messaggi[ $nome . '@' . $riavvii[ $nome ]['riavviato'] ] = substr( 'uptime: ' . $nome . ' ancora giu dopo il riavvio delle ' . $quando . ', serve un intervento a mano: ' . $elenco, 0, 300 );
+            $riavvii[ $nome ]['sms'] = $riavvii[ $nome ]['riavviato'];
+        }
         $posta[] = array( $noi, '[uptime] ' . $nome . ': ancora giù dopo il riavvio',
             'I siti ' . $elenco . ' sono ancora giù dopo il riavvio automatico delle ' . $quando . '.' . PHP_EOL
             . 'Stato della macchina ' . $cred['vm'] . ': ' . ( $r['prima'] === NULL ? 'non letto ( ' . $errore . ' )' : $r['prima'] ) . '.' . PHP_EOL
@@ -416,13 +431,52 @@
         file_put_contents( $cartella . 'riavvii.json', json_encode( $riavvii, JSON_PRETTY_PRINT ), LOCK_EX );
     }
 
+    // gli SMS: li manda questo server se ha le credenziali; se non le ha restano pendenti in stato.json, e li manda
+    // il primo server del cluster che le ha ( uptimeSmsMittente() ), che li segna inviati nel suo stato.json
+    $pendenti = isset( $prima['sms']['pendenti'] ) ? (array) $prima['sms']['pendenti'] : array();
+    $inviati = isset( $prima['sms']['inviati'] ) ? (array) $prima['sms']['inviati'] : array();
+    $fatti = $inviati;
+    foreach( $altri as $a ) {
+        if( $a !== NULL && isset( $a['sms']['inviati'] ) ) {
+            $fatti += (array) $a['sms']['inviati'];
+        }
+    }
+    foreach( $pendenti as $id => $m ) {
+        if( isset( $fatti[ $id ] ) || $m['ora'] < $ora - 86400 ) {
+            unset( $pendenti[ $id ] );
+        }
+    }
+    $invio = array();
+    foreach( $messaggi as $id => $testo ) {
+        if( $smsCred !== NULL ) {
+            $invio[ $id ] = $testo;
+        } else {
+            $pendenti[ $id ] = array( 'testo' => $testo, 'ora' => $ora );
+        }
+    }
+    if( $smsCred !== NULL && uptimeSmsMittente( $io, true, $altri ) === $io ) {
+        foreach( $altri as $a ) {
+            if( $a !== NULL && isset( $a['sms']['pendenti'] ) ) {
+                foreach( (array) $a['sms']['pendenti'] as $id => $m ) {
+                    if( ! isset( $fatti[ $id ] ) && $m['ora'] >= $ora - 86400 ) {
+                        $invio[ $id ] = $m['testo'];
+                    }
+                }
+            }
+        }
+    }
+    foreach( $invio as $id => $testo ) {
+        $inviati[ $id ] = $ora;
+    }
+    $inviati = array_filter( $inviati, function( $t ) use( $ora ) { return $t >= $ora - 172800; } );
+
     // la vista di questo server, per gli altri: pubblica solo i siti propri, così un sito tolto non resta in giro
     $pubblici = array();
     foreach( $locali as $h => $s ) {
         unset( $s['deploy'], $s['dichiarato'], $s['avvisa'] );
         $pubblici[ $h ] = $s;
     }
-    file_put_contents( $cartella . 'stato.json', json_encode( array( 'server' => $io, 'ora' => date( 'c', $ora ), 'dns' => $dns, 'impronta' => $impronta, 'divergenza' => $divergenza, 'assenti' => $assenti, 'isolamento' => $isolamento, 'gruppi' => $gruppi, 'siti' => $pubblici, 'vista' => $vista ), JSON_PRETTY_PRINT ), LOCK_EX );
+    file_put_contents( $cartella . 'stato.json', json_encode( array( 'server' => $io, 'ora' => date( 'c', $ora ), 'dns' => $dns, 'impronta' => $impronta, 'divergenza' => $divergenza, 'assenti' => $assenti, 'isolamento' => $isolamento, 'gruppi' => $gruppi, 'siti' => $pubblici, 'vista' => $vista, 'sms' => array( 'puo' => $smsCred !== NULL, 'pendenti' => $pendenti, 'inviati' => $inviati ) ), JSON_PRETTY_PRINT ), LOCK_EX );
     @chgrp( $cartella . 'stato.json', 'www-data' );
     @chmod( $cartella . 'stato.json', 0640 );
 
@@ -451,5 +505,12 @@
     foreach( $posta as $p ) {
         if( ! uptimeAvvisa( $conf['smtp'], $p[0], $p[1], $p[2], $errore ) ) {
             fwrite( STDERR, 'avviso non inviato: ' . $p[1] . ' ( ' . $errore . ' )' . PHP_EOL );
+        }
+    }
+
+    // SMS: uno fallito si scrive nel journal e non si ritenta, e non ferma la posta, già partita
+    foreach( $invio as $id => $testo ) {
+        if( ! uptimeSms( $smsCred, $sms['numeri'], $testo, $errore ) ) {
+            fwrite( STDERR, 'sms non inviato: ' . $id . ' ( ' . $errore . ' )' . PHP_EOL );
         }
     }
